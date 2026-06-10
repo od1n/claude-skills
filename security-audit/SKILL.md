@@ -483,6 +483,66 @@ When the stack is identified, apply these quick wins as a baseline before the de
 - Required status checks for security scans on PR.
 - Branch protection: signed commits, required reviewers for sensitive paths (`/deploy`, `/.github`, `/scripts/migration`).
 
+### Python / FastAPI
+- **Bind to `127.0.0.1`, not `0.0.0.0`**, for any internal-only service. Binding to `0.0.0.0` exposes the service to the entire network. If the service must accept external connections, add authentication middleware first.
+- **Never use `allow_origins=["*"]` with `allow_credentials=True`** — this is rejected by browsers and signals a misconfiguration. For internal APIs, use an explicit allowlist.
+- **`CORSMiddleware(allow_origins=["*"])`** on an unauthenticated service means any browser on the network can make cross-origin requests to it. Remove wildcard CORS on services that perform state changes.
+- **Authentication on every internal service** — do not assume a service is "safe" because it's on localhost or LAN. Other processes and XSS payloads run on the same host/network. Add a shared secret (header `X-Internal-Token`) or mutual TLS between services.
+- **Upload validation**: use `python-magic` for magic byte checks; validate `content_type` in `UploadFile` but do NOT trust it as the sole source of truth — re-encode images through Pillow to neutralize polyglots and malformed files.
+- **File size limits**: set `@app.post(..., dependencies=[Depends(max_body_size(10_000_000))])` — FastAPI has no built-in request body limit.
+- **LLM output validation**: treat model responses as untrusted input. Parse them through a strict Pydantic model before using the data. Never `eval()` or pass raw LLM output to SQL/shell.
+- **Secrets**: use `python-dotenv` + `.env` file excluded from git via `.gitignore`. Never hardcode API keys in source. Use `BaseSettings` (pydantic-settings) with `model_config = SettingsConfigDict(env_file=".env")`.
+- **Dependency scanning**: `pip-audit`, `safety check`, or `snyk test` in CI.
+- **`pickle` / `marshal` / `yaml.load` without `Loader=SafeLoader`**: all RCE gadgets. Use `json`, `tomllib`, or `yaml.safe_load`.
+- **Uvicorn production**: disable `--reload` in production (it uses file watchers that can be exploited for DoS and leaks module paths in errors). Use `workers > 1` only behind a reverse proxy.
+
+### SQLite
+- **WAL mode + `busy_timeout`**: always set `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;` to avoid `SQLITE_BUSY` errors under concurrent writes.
+- **Foreign keys OFF by default**: SQLite does not enforce foreign key constraints unless `PRAGMA foreign_keys=ON` is set per connection. Missing this allows orphaned records and referential integrity bypass.
+- **No per-user access control**: SQLite is a file, not a server. Access control is purely at the OS/file-system level. If the application process is compromised, full DB access is trivial.
+- **Encryption at rest**: SQLite has no native encryption. For sensitive data, use SQLCipher or encrypt the volume. For LAN-internal systems, document the risk explicitly.
+- **Connection string injection**: ensure the `Data Source` path comes from config/startup, never from user input. A crafted path with `;Password=` or `;Mode=` could alter behavior.
+- **Concurrent write contention**: SQLite uses a write lock per file. Under concurrent API calls, long transactions can starve readers. Keep transactions as short as possible and handle `SQLITE_BUSY` gracefully.
+- **Backup strategy**: since there's no WAL flush guarantee without `PRAGMA wal_checkpoint`, include periodic checkpoints and file-level backups in the operational runbook.
+
+### Intra-service trust boundaries (multi-process architectures)
+When a system has multiple processes (e.g., a Python AI service + a C# API) talking to each other:
+- **Treat every internal service as an untrusted boundary**, even on localhost. Other processes, XSS payloads, and SSRF chains can reach internal services.
+- **Add a shared secret**: the orchestrating service passes a secret header (e.g., `X-Internal-Token: <random 256-bit hex>`); the internal service rejects requests without it. Rotate the secret at each startup by generating it fresh and passing it as an env var.
+- **Bind internal-only services to `127.0.0.1`**, not `0.0.0.0`. A service on `0.0.0.0:8080` is reachable by every device on the LAN — not just the C# API.
+- **Separate read endpoints from write endpoints**: internal services that write to a DB are higher risk. If only the orchestrator needs to trigger writes, consider making the internal service stateless (pass data back to the orchestrator, let it write).
+- **Validate inputs from the orchestrator**: the internal service should not assume the orchestrator has validated inputs. Apply its own schema validation — defects in the orchestrator (bugs, injection) can cascade.
+
+### SMB / Network File Sharing (Windows LAN environments)
+
+When SQLite or other data files are accessed over SMB shares:
+
+- **Enable SMB signing and encryption**: On Windows Server/Pro, enable `RequireSecuritySignature` and `EncryptData` via `Set-SmbServerConfiguration`. SMB 3.0+ supports per-share encryption. Without this, all DB traffic (including password hashes, PII, financial data) travels in cleartext on the LAN.
+- **Restrict share permissions**: Never use "Everyone" / "Todos" with full access. Grant only the specific machine accounts or service accounts that need access. Apply both share-level AND NTFS permissions (belt and suspenders).
+- **Avoid SQLite over SMB when possible**: SQLite is designed for local access. Over SMB, you get: no encryption in transit (unless SMB 3.0 encryption is enabled), write lock contention across the network, potential corruption on network interruption. Prefer an architecture where only the host machine accesses SQLite directly, and remote clients connect via an API layer.
+- **Static IPs for servers**: DHCP changes break SMB paths. Pin server IPs to prevent service outages and stale credential caches.
+- **Credential management**: Use `cmdkey` or Windows Credential Manager for stored SMB credentials. Never embed credentials in scripts. Audit stored credentials periodically.
+- **Audit SMB access**: Enable Windows Security Auditing for Object Access on the shared folder. Review who accessed the share and when.
+
+### Windows Desktop Application Deployment (non-server environments)
+
+For systems deployed on Windows workstations (not servers) in small business / LAN environments:
+
+- **Auto-start scripts in Startup folder**: These run in the user's session context. If the user is an administrator, the services inherit admin privileges. Prefer Windows Task Scheduler with `RunLevel="LeastPrivilege"` or create a dedicated service account.
+- **No service isolation**: Unlike Windows Services, CMD/batch scripts in Startup have no process isolation, no automatic restart on crash, no health monitoring. Consider wrapping critical services with `sc.exe create` or NSSM (Non-Sucking Service Manager) for production reliability.
+- **Firewall rules**: Windows Firewall should explicitly allow only the required ports (5050, 5443, 8080) and block everything else. Don't rely on "LAN-only" code checks as the sole network boundary — firewall rules are enforced at the OS level.
+- **Windows Defender exclusions**: If the application directory is excluded from real-time scanning (common for performance), document this as a risk — malware in that directory won't be caught.
+
+### Internal Python Services (FastAPI, Flask, etc.) — Extended Hardening
+
+Beyond the basics in the Python/FastAPI section:
+
+- **Generate auth tokens at startup**: For internal service-to-service auth, generate a cryptographically random token (`secrets.token_hex(32)`) at startup. Pass it to both the caller and the callee via environment variables. The callee rejects any request without a valid `X-Internal-Token` header. Rotate on every restart.
+- **Bind internal-only services to 127.0.0.1**: If the service only needs to accept connections from localhost (same machine), bind to `127.0.0.1`, never `0.0.0.0`. If it must accept from other machines, add the auth token AND a LAN-only IP check.
+- **CORS is not authentication**: `allow_origins=["*"]` with no auth means any browser on the network can call your service. Even `allow_origins=["http://specific-host"]` is bypassable from non-browser clients. CORS is a browser-side restriction, not a server-side security boundary.
+- **File size limits on upload endpoints**: FastAPI has no built-in request body limit. Add `Depends(max_body_size(...))` or configure uvicorn's `--limit-max-request-size`.
+- **Uvicorn production settings**: Disable `--reload` (uses file watchers, leaks paths). Set `--limit-concurrency` to prevent resource exhaustion. Use `--proxy-headers` only behind a trusted reverse proxy.
+
 ---
 
 ## Final note
