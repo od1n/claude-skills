@@ -1,6 +1,6 @@
 ---
 name: security-audit
-description: "Perform a comprehensive, adversarial security audit of a codebase, API, application, or system design. Acts as a senior security engineer and red-team specialist. Identifies vulnerabilities across all layers (frontend, backend, auth, database, infra, dependencies, supply chain, AI/LLM, mobile), maps attack chains, and produces a structured report with severity, exploitation scenarios, and remediations. Anchored to OWASP Top 10 2025, OWASP API Security Top 10 2023, OWASP ASVS 5.0, OWASP MASVS, OWASP LLM Top 10 2025, NIST SSDF, and SLSA. MANDATORY TRIGGERS: 'security audit', 'audit my code for vulnerabilities', 'red team this', 'find security issues', 'pen test this code', 'vulnerability audit', 'OWASP review', 'audit this for security'. STRONG TRIGGERS: 'review for security', 'security review', 'is this secure', 'find vulnerabilities', 'attack this code', 'how would a hacker break this', 'threat model this'. Do NOT trigger on: simple code review requests, performance reviews, generic 'review this'. DO trigger when the user explicitly asks about security, attack surface, vulnerabilities, hardening, threat modeling, or pre-deploy review."
+description: "Perform a comprehensive, adversarial security audit of a codebase, API, application, or system design. Acts as a senior security engineer and red-team specialist. Identifies vulnerabilities across all layers (frontend, backend, auth, database, infra, dependencies, supply chain, AI/LLM, mobile, BaaS/Supabase, in-app purchases, privacy & data-erasure compliance), maps attack chains, and produces a structured report with severity, exploitation scenarios, and remediations. Anchored to OWASP Top 10 2025, OWASP API Security Top 10 2023, OWASP ASVS 5.0, OWASP MASVS, OWASP LLM Top 10 2025, NIST SSDF, and SLSA. MANDATORY TRIGGERS: 'security audit', 'audit my code for vulnerabilities', 'red team this', 'find security issues', 'pen test this code', 'vulnerability audit', 'OWASP review', 'audit this for security'. STRONG TRIGGERS: 'review for security', 'security review', 'is this secure', 'find vulnerabilities', 'attack this code', 'how would a hacker break this', 'threat model this'. Do NOT trigger on: simple code review requests, performance reviews, generic 'review this'. DO trigger when the user explicitly asks about security, attack surface, vulnerabilities, hardening, threat modeling, or pre-deploy review."
 ---
 
 # Security Audit (red-team mindset)
@@ -544,6 +544,29 @@ Beyond the basics in the Python/FastAPI section:
 - **Uvicorn production settings**: Disable `--reload` (uses file watchers, leaks paths). Set `--limit-concurrency` to prevent resource exhaustion. Use `--proxy-headers` only behind a trusted reverse proxy.
 
 ---
+
+### Supabase / BaaS (Postgres + Edge Functions + Auth)
+- **RLS is two switches, not one.** A table needs BOTH `ENABLE ROW LEVEL SECURITY` *and* a policy. Policy without ENABLE = inert (table wide open); ENABLE without policy = deny-all. Grep every user/tenant table for both. Consider `FORCE ROW LEVEL SECURITY` for tables the table-owner role also queries.
+- **Tenant id must be a real FK, not free text.** A `group_id`/`org_id` stored as `TEXT` with no `REFERENCES ... ON DELETE CASCADE` silently breaks cascade deletion (orphaned personal data on account erasure) and referential integrity. Enumerate every tenant-scoped table and confirm the tenant column is a typed FK with the intended ON DELETE action.
+- **Edge Functions: derive identity from the JWT, never the body.** Any function that mutates user data must verify `Authorization` via `auth.getUser()` and use the token's user id. Reading `user_id` from the request body = trivial account takeover / privilege grant. The `service_role` key bypasses RLS: use it only for genuine admin ops, and NEVER ship it to the client.
+- **Key hygiene.** `SERVICE_ROLE_KEY` lives only in function env. Client gets the anon/publishable key only. Values injected via `--dart-define`/`String.fromEnvironment` are embedded in the built binary — treat as public (fine for anon keys, never for secrets).
+- **SECURITY DEFINER RPCs.** Set `search_path = public`, `REVOKE ALL ... FROM PUBLIC`, `GRANT EXECUTE ... TO authenticated`, and validate inputs. These run as owner and bypass RLS.
+- **CORS.** `Access-Control-Allow-Origin: *` on privileged write endpoints is acceptable only with strict token auth; scope origins where feasible.
+
+### In-app purchase / subscription integrity (IAP, receipts, webhooks)
+- **Server-side validation is mandatory.** Validate Google Play purchase tokens against the Play Developer API and Apple receipts against Apple's verify endpoint. Never trust client-reported plan, price, cycle, or entitlement.
+- **Entitlement must be server-authoritative.** The paid flag lives in a DB row written only by a validated server path. A local flag (SharedPreferences/localStorage) as the source of truth is trivially spoofable.
+- **Webhook trust.** Verify provider signatures (Stripe/LemonSqueezy/RevenueCat) or the caller JWT; derive the user from the validated payload, not from client-supplied ids.
+- **Replay / idempotency.** Dedupe by purchase/order id; persist the token to detect reuse and prevent double-grants.
+
+## Data deletion & privacy compliance (account erasure)
+Applies to any app with account creation. Anchored to GDPR Art. 17 (right to erasure), CCPA/CPRA delete rights, and the Google Play / Apple **account-deletion policy** (must offer in-app AND a web URL to delete the account and its data, and declare it in Data Safety).
+
+- **Enumerate, then prove.** List every table/store holding data tied to the user or their tenant. For each, prove deletion happens — via a cascade FK or an explicit delete. Do not assume `auth.admin.deleteUser` cascade covers everything: it only reaches rows with a real `ON DELETE CASCADE` FK to `auth.users`. Tenant-id-as-TEXT tables and cross-tenant shared rows are the usual misses.
+- **Completeness test.** After a test deletion, query every table by the user's ids and assert zero rows (except legally-retained, anonymized billing records).
+- **Payment data.** Never store PAN/CVV (PCI-DSS) — rely on the processor's vault. You MAY retain minimal billing records (order id, amount, date, invoice) where tax/accounting law requires (often years), but strip other PII and document the retention period. On deletion, cancel active subscriptions at the provider and request provider-side data deletion where applicable. Storing a raw purchase token/receipt is a reference, not card data, but delete it with the account.
+- **Don't forget the edges.** Push/device tokens, uploaded files/receipts (OCR images), IP/access logs, analytics, and backups. Ensure deleted-user data ages out of backups/logs within the stated retention window.
+- **Owner-of-shared-tenant edge case.** Deleting a user who owns a shared group/org must either block (force admin transfer) or reassign ownership — never silently orphan co-members' data.
 
 ## Final note
 
