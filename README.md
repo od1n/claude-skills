@@ -5,7 +5,7 @@ Coleccion personal de skills de Claude Code para usar en cualquier proyecto.
 ## Que hay aqui
 
 - `premortem/` — premortem estructurado de un proyecto.
-- `security-audit/` — auditoria OWASP de un servicio web.
+- `security-audit/` — auditoria de seguridad, pentesting, IA/LLM y resiliencia (modular: `SKILL.md` + `references/` + `scripts/quick-sec-scan.ps1`, auto-evolutiva por stack).
 - `bash-write-large-files/` — escribir archivos grandes con bash sin issues.
 - `dotnet-ef-postgres-integration-tests/` — Testcontainers + EF Core + Postgres.
 - `github-actions-trx-debug/` — debugging de TRX corruptos en GH Actions.
